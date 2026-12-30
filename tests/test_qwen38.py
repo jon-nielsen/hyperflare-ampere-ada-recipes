@@ -403,6 +403,98 @@ def test_offline_qwen38_rank_costs_exact_layout_and_planning_fit():
     assert plan_sm86.world_size == 1 and plan_sm86.pages > 0
 
 
+def test_offline_qwen38_dynamic_lru_high_bpw_planning_fit():
+    from ignition.planning import Gpu, fit
+
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.recipe import RECIPE, Qwen38Parameters
+
+    ckpt_2bpw = replace(
+        RECIPE.checkpoints[0],
+        device_bytes=35_530_119_168,
+        draft_bytes=662_826_496,
+        stored_bytes=63_603_253_924,
+    )
+    rtx3090 = Gpu(0, "RTX 3090", "gpu-3090", 24 << 30, 23 << 30, (8, 6))
+    ctx = ParameterContext(gpus=(rtx3090,), checkpoint=ckpt_2bpw)
+
+    params_2bpw = Qwen38Parameters(
+        int8_kv=True,
+        exl3_dynamic_lru_capacity=224,
+        prefill_chunk=2048,
+        max_concurrency=2,
+    )
+    adjusted = params_2bpw.adjust_weights_bytes(ckpt_2bpw.device_bytes, ctx)
+    old_1bit_adjusted = 35_530_119_168 - 46 * 288 * 3 * (2560 * 640 // 8)
+    assert adjusted < 20 << 30
+    assert (17 << 30) <= adjusted < (18 << 30)
+    assert adjusted == 18_448_517_040
+    assert adjusted < old_1bit_adjusted
+
+    for int8_kv in (True, False):
+        params = Qwen38Parameters(
+            int8_kv=int8_kv,
+            exl3_dynamic_lru_capacity=224,
+            prefill_chunk=2048,
+            max_concurrency=2,
+        )
+        plan = fit(RECIPE, ckpt_2bpw, (rtx3090,), parameters=params)
+        assert plan.world_size == 1 and plan.pages > 0
+
+    no_mtp_params = Qwen38Parameters(
+        int8_kv=True,
+        exl3_dynamic_lru_capacity=224,
+        prefill_chunk=2048,
+        max_concurrency=2,
+        speculation=SpeculationParameters(
+            draft_tokens=0, max_draft_tokens=7, token_capacity=64
+        ),
+    )
+    with_mtp_params = replace(
+        no_mtp_params,
+        speculation=SpeculationParameters(
+            draft_tokens=5, max_draft_tokens=7, token_capacity=64
+        ),
+    )
+    adjusted_no_mtp = no_mtp_params.adjust_weights_bytes(ckpt_2bpw.device_bytes, ctx)
+    adjusted_with_mtp = with_mtp_params.adjust_weights_bytes(ckpt_2bpw.device_bytes, ctx)
+    assert adjusted_no_mtp < adjusted_with_mtp
+    assert adjusted_with_mtp - adjusted_no_mtp == ckpt_2bpw.draft_bytes
+
+
+def test_offline_qwen38_200bpw_checkpoint_registration_and_fit():
+    from ignition.planning import Gpu, fit
+
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.recipe import RECIPE, Qwen38Parameters
+
+    ckpt_200 = next(
+        c for c in RECIPE.checkpoints if c.alias == "qwen3.8-flash-exl3-2.00bpw"
+    )
+    assert ckpt_200.repository == "WynnD/Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+    assert ckpt_200.revision == "355a1fd31d75bc3ed3356256eefd2930baa10437"
+    assert (
+        ckpt_200.served_model_name
+        == "Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+    )
+    assert ckpt_200.stored_bytes == 63_603_253_924
+    assert ckpt_200.device_bytes == 35_530_119_168
+    assert ckpt_200.mapped_host_bytes == 1_271_398_400
+    assert ckpt_200.draft_bytes == 662_826_496
+
+    rtx3090 = Gpu(0, "RTX 3090", "gpu-3090", 24 << 30, 23 << 30, (8, 6))
+    plan = fit(
+        RECIPE,
+        ckpt_200,
+        (rtx3090,),
+        parameters=Qwen38Parameters(
+            int8_kv=True,
+            exl3_dynamic_lru_capacity=224,
+            prefill_chunk=2048,
+            max_concurrency=2,
+        ),
+    )
+    assert plan.world_size == 1 and plan.pages > 0
+
+
 def test_offline_qwen38_contract_template_and_decoder_inputs():
     torch = pytest.importorskip("torch")
     from ignition.preparation.execution import GraphSignature
@@ -588,3 +680,164 @@ def test_offline_qwen38_declared_views_includes_gdn_ple_and_hc_gain():
     ptrs = {t.data_ptr() for _, _, t, _, _ in declared_views(declared)}
     for required in (gain, gdn_conv, gdn_a_log, gdn_dt, gdn_norm, ple_conv, ple_nk, ple_nq, ple_nc):
         assert required.data_ptr() in ptrs
+
+
+def test_offline_qwen38_slice_draft_probabilities_contiguous():
+    torch = pytest.importorskip("torch")
+    from ignition.components.capacity import parallel_speculative_shapes
+
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.speculative_model import (
+        slice_draft_probabilities,
+    )
+
+    backing = torch.zeros((4, 7, 256), dtype=torch.float32)
+    backing_ptr = backing.untyped_storage().data_ptr()
+
+    cases = [(1, 1), (2, 1), (1, 2), (1, 4), (1, 6), (2, 4), (2, 6)]
+    cases.extend(
+        (b, min(w, packed))
+        for b, w, packed in parallel_speculative_shapes(2, (1, 6), 64, 8)
+    )
+
+    for b, ew in cases:
+        view = slice_draft_probabilities(backing, b, ew)
+        assert view.shape == (b, max(1, ew - 1), 256)
+        assert view.is_contiguous()
+        assert view.untyped_storage().data_ptr() == backing_ptr
+        verify_slice = view[:, : ew - 1]
+        assert verify_slice.shape == (b, ew - 1, 256)
+        assert verify_slice.is_contiguous()
+
+    with pytest.raises(ValueError):
+        slice_draft_probabilities(backing, 8, 6)
+    with pytest.raises(ValueError):
+        slice_draft_probabilities(backing.transpose(0, 1), 1, 2)
+
+
+def test_offline_recurrent_and_hc_benchmark_producers():
+    torch = pytest.importorskip("torch")
+    from hyperflare_ampere_ada_recipes.components.hyperconnection import (
+        _HyperconnectionBenchmarkInputs,
+    )
+    from hyperflare_ampere_ada_recipes.components.recurrent import (
+        BenchmarkStateArena,
+        RecurrentBenchmarkInputs,
+        _benchmark_state_key,
+    )
+    from hyperflare_ampere_ada_recipes.recipes.qwen38.state import HybridStatePool
+
+    pool = HybridStatePool.allocate(8, torch.device("cpu"), speculative_tokens=7)
+    assert _benchmark_state_key(pool.gdn[0].convolution) == _benchmark_state_key(
+        pool.gdn[0].recurrent
+    )
+    arena = BenchmarkStateArena(
+        pool.gdn[0].recurrent, storage=pool.backing, backed_slots=5
+    )
+    assert arena.allocated_nbytes == 0
+    assert arena.borrowed_nbytes == pool.backing.nbytes
+
+    q_dim = 16 * 128
+    value_dim = 48 * 128
+    qkv = torch.zeros(
+        (64, 2 * q_dim + value_dim), dtype=torch.bfloat16
+    )
+    q = qkv[:, :q_dim].view(64, 16, 128)
+    k = qkv[:, q_dim : 2 * q_dim].view(64, 16, 128)
+    v = qkv[:, 2 * q_dim :].view(64, 48, 128)
+    args = {
+        "q": q,
+        "k": k,
+        "v": v,
+        "a": torch.zeros((64, 48), dtype=torch.bfloat16),
+        "b": torch.zeros((64, 48), dtype=torch.bfloat16),
+        "A_log": torch.zeros((48,), dtype=torch.float32),
+        "dt_bias": torch.zeros((48,), dtype=torch.bfloat16),
+        "recurrent_state": pool.gdn[0].recurrent,
+        "cu_seqlens": torch.zeros((2,), dtype=torch.int32),
+        "initial_state_indices": torch.zeros((1,), dtype=torch.int64),
+        "final_state_indices": torch.zeros((1,), dtype=torch.int64),
+        "checkpoint_state_indices": torch.zeros((1,), dtype=torch.int64),
+        "checkpoint_offsets": torch.zeros((1,), dtype=torch.int32),
+        "num_seqs": torch.zeros((1,), dtype=torch.int32),
+        "num_tokens": torch.zeros((1,), dtype=torch.int32),
+        "output": torch.zeros((64, 48, 128), dtype=torch.bfloat16),
+    }
+    pool.backing[5:].fill_(0x5A)
+    inputs = RecurrentBenchmarkInputs(args, mode="prefill", arena=arena)
+    assert len(inputs.producers) == 2
+    inputs.reset()
+    inputs.producers[0]()
+    inputs.producers[1]()
+    for tensor in (
+        inputs.args["q"],
+        inputs.args["k"],
+        inputs.args["v"],
+        inputs.args["a"],
+        inputs.args["b"],
+    ):
+        assert torch.isfinite(tensor).all()
+        assert tensor.count_nonzero() > 0
+    assert pool.backing[5:].eq(0x5A).all()
+    with pytest.raises(ValueError, match="benchmark state pool cannot hold"):
+        small_arena = BenchmarkStateArena(
+            pool.gdn[0].recurrent, storage=pool.backing, backed_slots=2
+        )
+        RecurrentBenchmarkInputs(args, mode="prefill", arena=small_arena)
+
+    tokens, hidden, streams, lowrank = 4, 16, 4, 8
+    residual_width = streams * hidden
+    weight = torch.linspace(0.5, 1.5, residual_width, dtype=torch.float32)
+    hc_cases = {
+        "grouped_rmsnorm": (
+            (
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                weight,
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+            ),
+            1,
+            (0,),
+        ),
+        "scaled_silu": (
+            (
+                torch.zeros((tokens, lowrank), dtype=torch.bfloat16),
+                torch.zeros((tokens, lowrank), dtype=torch.bfloat16),
+            ),
+            None,
+            (0,),
+        ),
+        "combine": (
+            (
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+                torch.zeros((tokens, 4), dtype=torch.bfloat16),
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+            ),
+            None,
+            (0, 1, 2),
+        ),
+        "combine_norm": (
+            (
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+                torch.zeros((tokens, 4), dtype=torch.bfloat16),
+                weight,
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+                torch.zeros((tokens, residual_width), dtype=torch.bfloat16),
+            ),
+            3,
+            (0, 1, 2),
+        ),
+    }
+    for operation, (arguments, weight_index, input_indices) in hc_cases.items():
+        fixture = _HyperconnectionBenchmarkInputs(operation, arguments)
+        fixture.produce()
+        for index in input_indices:
+            target = fixture.arguments[index]
+            assert torch.isfinite(target).all()
+            assert target.count_nonzero() > 0
+        if weight_index is not None:
+            assert fixture.arguments[weight_index] is arguments[weight_index]
+        for output in (
+            fixture.output if isinstance(fixture.output, tuple) else (fixture.output,)
+        ):
+            assert not output.count_nonzero()

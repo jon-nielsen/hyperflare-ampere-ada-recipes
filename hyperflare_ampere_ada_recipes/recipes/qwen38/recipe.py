@@ -70,6 +70,18 @@ _EXL3_132_DEVICE_BYTES = 24_819_181_568
 _EXL3_132_MAPPED_HOST_BYTES = 1_271_398_400
 _EXL3_132_DRAFT_BYTES = 662_826_496
 
+# Published community EXL3 MUL1 2.00bpw OPD+QAD checkpoint (uniform 2.00bpw routed experts, 6.0bpw dense/head).
+_EXL3_200_REPO = "WynnD/Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+_EXL3_200_REVISION = "355a1fd31d75bc3ed3356256eefd2930baa10437"
+_EXL3_200_SERVED_NAME = "Qwen3.8-Flash-Next-exl3-2.00bpw-v3-OPD-QAD"
+_EXL3_200_STORED_BYTES = 63_603_253_924
+_EXL3_200_DEVICE_BYTES = 35_530_119_168
+_EXL3_200_MAPPED_HOST_BYTES = 1_271_398_400
+_EXL3_200_DRAFT_BYTES = 662_826_496
+
+# Approximate resident non-routed device weights (5.0 bpw dense backbone + lm_head + BF16 norms/routers/HC/shared experts).
+_EXL3_NON_ROUTED_DEVICE_BYTES = 4_500_000_000
+
 # Static scratch, workspace, and CUDA graph overhead for TP=1 SM8x EXL3 Qwen3.8-Flash-Next.
 _EXL3_GRAPH_BASE_BYTES = 256 << 20
 _EXL3_PREFILL_TOKEN_SCRATCH_BYTES = 524_288
@@ -350,21 +362,36 @@ class Qwen38Parameters(RecipeParameters):
             and context.checkpoint.draft_bytes > 0
         ):
             weights_bytes = max(1, weights_bytes - context.checkpoint.draft_bytes)
-        offloaded = 0
+        g = QWEN38_GEOMETRY
+        est_layers = max(1, g.num_hidden_layers - 2)
         if self.exl3_host_cold_experts > 0:
-            offloaded = self.exl3_host_cold_experts
-        elif 0 < self.exl3_dynamic_lru_capacity < 512:
-            offloaded = 512 - self.exl3_dynamic_lru_capacity
-        if offloaded > 0:
-            g = QWEN38_GEOMETRY
-            est_layers = max(1, g.num_hidden_layers - 2)
             cold_trellis_bytes = (
+                est_layers
+                * self.exl3_host_cold_experts
+                * 3
+                * (g.hidden_size * g.moe_intermediate_size // 8)
+            )
+            weights_bytes = max(1, weights_bytes - cold_trellis_bytes)
+        elif 0 < self.exl3_dynamic_lru_capacity < g.num_experts:
+            offloaded = g.num_experts - self.exl3_dynamic_lru_capacity
+            cold_1bit_bytes = (
                 est_layers
                 * offloaded
                 * 3
                 * (g.hidden_size * g.moe_intermediate_size // 8)
             )
-            weights_bytes = max(1, weights_bytes - cold_trellis_bytes)
+            draft_active = (
+                context.checkpoint.draft_bytes
+                if (
+                    context.checkpoint is not None
+                    and context.checkpoint.draft_bytes > 0
+                    and (self.speculation is None or self.speculation.draft_tokens > 0)
+                )
+                else 0
+            )
+            routed_pool_est = max(0, weights_bytes - draft_active - _EXL3_NON_ROUTED_DEVICE_BYTES)
+            proportional_bytes = int(routed_pool_est * (offloaded / g.num_experts))
+            weights_bytes = max(1, weights_bytes - max(cold_1bit_bytes, proportional_bytes))
         return weights_bytes
 
     def manifest_parameters(self, context: ParameterContext):
@@ -568,6 +595,19 @@ RECIPE = Recipe(
             ranks=_DEFAULT_RANKS,
             plain_ranks=_DEFAULT_PLAIN_RANKS,
             served_model_name=_EXL3_132_SERVED_NAME,
+        ),
+        Checkpoint(
+            alias="qwen3.8-flash-exl3-2.00bpw",
+            repository=_EXL3_200_REPO,
+            revision=_EXL3_200_REVISION,
+            architecture="Qwen4ExpForConditionalGeneration",
+            stored_bytes=_EXL3_200_STORED_BYTES,
+            device_bytes=_EXL3_200_DEVICE_BYTES,
+            mapped_host_bytes=_EXL3_200_MAPPED_HOST_BYTES,
+            draft_bytes=_EXL3_200_DRAFT_BYTES,
+            ranks=_DEFAULT_RANKS,
+            plain_ranks=_DEFAULT_PLAIN_RANKS,
+            served_model_name=_EXL3_200_SERVED_NAME,
         ),
     ),
     context=262_144,
