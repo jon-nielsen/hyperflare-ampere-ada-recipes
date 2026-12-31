@@ -26,6 +26,7 @@ from hyperflare_ampere_ada_recipes.components.exl3 import (
     EXL3_DENSE_BITS,
     EXL3EmbeddingWeight,
     EXL3TrellisWeight,
+    _normalize_exl3_bits,
     exl3_bits_from_trellis,
     validate_mul1_sentinel,
 )
@@ -433,19 +434,161 @@ def _load_int4_linear(
     expected_ns: tuple[int, ...],
     device: torch.device,
     locks: torch.Tensor | None = None,
+    group_size: int = 256,
+    rows=None,
+    columns=None,
 ) -> PreparedHummingLinear | HummingLinearWeight:
+    """Load whole or group-aligned INT4 projections from a checkpoint reader.
+
+    ``rows`` and ``columns`` accept one ``[start, end)`` pair for a single
+    prefix, or one pair per prefix for a fused projection group. Output rows
+    may include an EXL3-style padded tail; input columns must remain inside the
+    checkpoint. Both axes use 128-feature shard boundaries, and every requested
+    boundary must also be a multiple of ``group_size``.
+    """
+    if rows is not None and columns is not None:
+        raise ValueError("an INT4 projection cannot shard both rows and columns")
+    if type(group_size) is not int or group_size <= 0:
+        raise ValueError(f"INT4 group_size must be a positive integer, got {group_size!r}")
+    if shape_k <= 0 or shape_k % group_size or shape_k % 8:
+        raise ValueError(
+            f"INT4 input width {shape_k} must be divisible by group_size={group_size} and 8"
+        )
+    if columns is not None and group_size % 2:
+        raise ValueError(f"INT4 input-column sharding requires an even group_size, got {group_size}")
+
+    def per_prefix(bounds, label: str):
+        if bounds is None:
+            return (None,) * len(prefixes)
+        try:
+            values = tuple(bounds)
+        except TypeError as error:
+            raise ValueError(f"{label} must be a [start, end) pair or one pair per prefix") from error
+        if len(prefixes) == 1 and len(values) == 2 and all(type(value) is int for value in values):
+            return (values,)
+        if len(values) != len(prefixes):
+            raise ValueError(f"{label} requires one [start, end) pair per prefix")
+        normalized = []
+        for value in values:
+            if value is None:
+                normalized.append(None)
+                continue
+            try:
+                pair = tuple(value)
+            except TypeError as error:
+                raise ValueError(f"{label} contains an invalid boundary {value!r}") from error
+            if len(pair) != 2 or any(type(bound) is not int for bound in pair):
+                raise ValueError(f"{label} contains an invalid boundary {value!r}")
+            normalized.append(pair)
+        return tuple(normalized)
+
+    row_bounds = per_prefix(rows, "INT4 output rows")
+    column_bounds = per_prefix(columns, "INT4 input columns")
+
+    def validate_bounds(bounds, extent: int, label: str, *, padded: bool) -> None:
+        start, end = bounds
+        if not 0 <= start < end:
+            raise ValueError(f"{label} must be a nonempty [start, end) range, got {bounds!r}")
+        if start % 128 or end % 128:
+            raise ValueError(f"{label} must be 128-aligned, got [{start}, {end})")
+        if start % group_size or end % group_size:
+            raise ValueError(
+                f"{label} boundaries must be multiples of group_size={group_size}, "
+                f"got [{start}, {end})"
+            )
+        if start >= extent:
+            raise ValueError(f"{label} starts at {start}, past the checkpoint extent {extent}")
+        if end > extent and not padded:
+            raise ValueError(f"{label} [{start}, {end}) exceeds the checkpoint extent {extent}")
+
     packed_parts = []
     scale_parts = []
     offset_parts = []
-    for prefix, expected_n in zip(prefixes, expected_ns, strict=True):
+    local_ns = []
+    local_ks = set()
+    for prefix, expected_n, row_bound, column_bound in zip(
+        prefixes, expected_ns, row_bounds, column_bounds, strict=True
+    ):
         packed = reader.get(f"{prefix}.weight_packed")
         scale = reader.get(f"{prefix}.weight_scale")
         offset = reader.get(f"{prefix}.weight_offset")
-        if tuple(packed.shape) != (expected_n, shape_k // 2):
-            raise ValueError(f"{prefix}.weight_packed: expected {(expected_n, shape_k // 2)}, got {tuple(packed.shape)}")
+        expected_packed = (expected_n, shape_k // 2)
+        expected_aux = (expected_n, shape_k // group_size)
+        if tuple(packed.shape) != expected_packed:
+            raise ValueError(
+                f"{prefix}.weight_packed: expected {expected_packed}, got {tuple(packed.shape)}"
+            )
+        if tuple(scale.shape) != expected_aux or tuple(offset.shape) != expected_aux:
+            raise ValueError(
+                f"{prefix} scale/offset: expected {expected_aux}, "
+                f"got {tuple(scale.shape)} and {tuple(offset.shape)}"
+            )
+
+        local_n = expected_n
+        local_k = shape_k
+        if row_bound is not None:
+            validate_bounds(
+                row_bound,
+                expected_n,
+                f"{prefix} output rows",
+                padded=True,
+            )
+            start, end = row_bound
+            valid_end = min(end, expected_n)
+            packed = packed[start:valid_end]
+            scale = scale[start:valid_end]
+            offset = offset[start:valid_end]
+            if end > valid_end:
+                padding = end - valid_end
+                packed = torch.cat(
+                    (
+                        packed,
+                        torch.zeros(
+                            (padding, packed.shape[1]), dtype=packed.dtype, device=packed.device
+                        ),
+                    ),
+                    dim=0,
+                )
+                scale = torch.cat(
+                    (
+                        scale,
+                        torch.zeros(
+                            (padding, scale.shape[1]), dtype=scale.dtype, device=scale.device
+                        ),
+                    ),
+                    dim=0,
+                )
+                offset = torch.cat(
+                    (
+                        offset,
+                        torch.zeros(
+                            (padding, offset.shape[1]), dtype=offset.dtype, device=offset.device
+                        ),
+                    ),
+                    dim=0,
+                )
+            local_n = end - start
+        elif column_bound is not None:
+            validate_bounds(
+                column_bound,
+                shape_k,
+                f"{prefix} input columns",
+                padded=False,
+            )
+            start, end = column_bound
+            packed = packed[:, start // 2 : end // 2]
+            scale = scale[:, start // group_size : end // group_size]
+            offset = offset[:, start // group_size : end // group_size]
+            local_k = end - start
+        local_ns.append(local_n)
+        local_ks.add(local_k)
         packed_parts.append(packed)
         scale_parts.append(scale)
         offset_parts.append(offset)
+
+    if len(local_ks) != 1:
+        raise ValueError("fused INT4 input-column shards must have the same local width")
+    local_k = local_ks.pop()
     packed_cat = (packed_parts[0] if len(packed_parts) == 1 else torch.cat(packed_parts, dim=0)).to(device)
     scale_cat = (scale_parts[0] if len(scale_parts) == 1 else torch.cat(scale_parts, dim=0)).to(device)
     offset_cat = (offset_parts[0] if len(offset_parts) == 1 else torch.cat(offset_parts, dim=0)).to(device)
@@ -453,8 +596,9 @@ def _load_int4_linear(
         packed_cat,
         scale_cat,
         offset_cat,
-        shape_n=sum(expected_ns),
-        shape_k=shape_k,
+        shape_n=sum(local_ns),
+        shape_k=local_k,
+        group_size=group_size,
     )
     return _maybe_prepare_linear(raw, device=device, locks=locks)
 
@@ -478,6 +622,16 @@ def _load_nvfp4_linear(
     return _maybe_prepare_linear(raw, device=device, locks=locks)
 
 
+def _validate_exl3_expected_bits(prefix: str, bits, expected_bits) -> None:
+    if expected_bits is None:
+        return
+    expected = _normalize_exl3_bits(expected_bits, allowed=EXL3_DENSE_BITS)
+    if type(bits) is not type(expected) or bits != expected:
+        raise ValueError(
+            f"{prefix}.trellis: expected EXL3 bitrate {expected}, got {bits}"
+        )
+
+
 def _load_exl3_linear(
     reader: _CheckpointReader,
     prefix: str,
@@ -486,6 +640,7 @@ def _load_exl3_linear(
     shape_k: int,
     device: torch.device,
     default_codebook: str | None = None,
+    expected_bits=None,
 ) -> EXL3TrellisWeight:
     """Load one EXL3 MUL1 dense linear projection into persistent storage."""
     if reader.has(f"{prefix}.bias"):
@@ -503,6 +658,7 @@ def _load_exl3_linear(
     if t_cpu.ndim != 3 or t_cpu.dtype != torch.int16:
         raise ValueError(f"{prefix}.trellis: expected 3D int16, got {t_cpu.dtype} {tuple(t_cpu.shape)}")
     bits = exl3_bits_from_trellis(tuple(t_cpu.shape), name=f"{prefix}.trellis", allowed=EXL3_DENSE_BITS)
+    _validate_exl3_expected_bits(prefix, bits, expected_bits)
     in_features = int(t_cpu.shape[0]) * 16
     out_features = int(t_cpu.shape[1]) * 16
     padded_n = ((shape_n + 127) // 128) * 128
@@ -600,6 +756,7 @@ class GlimmerLoader:
         columns=None,
         padded_rows: bool = False,
         default_codebook: str | None = None,
+        expected_bits=None,
     ) -> EXL3TrellisWeight:
         """Load one projection, optionally slicing its output rows or input columns."""
         if rows is None and columns is None and expected_in is not None and expected_out is not None:
@@ -610,6 +767,7 @@ class GlimmerLoader:
                 shape_k=expected_in,
                 device=self.device,
                 default_codebook=default_codebook,
+                expected_bits=expected_bits,
             )
         if self.reader.has(f"{prefix}.bias"):
             raise ValueError(f"{prefix}: Muse Glimmer EXL3 linear projections do not support bias")
@@ -626,6 +784,7 @@ class GlimmerLoader:
         if t_cpu.ndim != 3 or t_cpu.dtype != torch.int16:
             raise ValueError(f"{prefix}.trellis: expected 3D int16, got {t_cpu.dtype} {tuple(t_cpu.shape)}")
         bits = exl3_bits_from_trellis(tuple(t_cpu.shape), name=f"{prefix}.trellis", allowed=EXL3_DENSE_BITS)
+        _validate_exl3_expected_bits(prefix, bits, expected_bits)
         full_in = int(t_cpu.shape[0]) * _EXL3_BLOCK
         full_out = int(t_cpu.shape[1]) * _EXL3_BLOCK
         if expected_in is not None and full_in != expected_in:

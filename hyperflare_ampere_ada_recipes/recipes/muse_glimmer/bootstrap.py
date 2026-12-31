@@ -136,8 +136,6 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Muse-Glimmer Ampere/Ada preparation requires one GPU or two TP2 devices")
         if len(self.devices) == 2 and len(set(self.devices)) != 2:
             raise ValueError("Muse-Glimmer local TP2 preparation requires two distinct devices")
-        if len(self.devices) == 2 and self.dflash:
-            raise UsageError("Muse-Glimmer TP2 does not support speculative decoding")
         request_capacity(self.max_active)
         if not PAGE_TOKENS <= self.context <= 1_048_576 or self.context % PAGE_TOKENS:
             raise ValueError("Muse-Glimmer context must be 128-aligned in [128, 1048576]")
@@ -159,9 +157,68 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("--mtp-only requires enabled DFlash2 speculation with positive draft depth")
 
 
-def _embedding_gather_max_rows(tokens: int) -> int:
-    """Cover every prefill row in the decoder's single embedding gather."""
-    return tokens
+@dataclass(frozen=True)
+class SpeculativeCollectiveCapacities:
+    """Row capacities shared by the existing TP2 collective channels."""
+
+    all_reduce_tokens: int
+    hidden_gather_rows: int
+    vocabulary_gather_rows: int
+    draft_rows_max: int
+
+
+def _speculative_collective_capacities(
+    *,
+    prefill_chunk_size: int,
+    slots: int,
+    round_shapes,
+    block_size: int | None,
+    world_size: int,
+    tokens: int | None = None,
+) -> SpeculativeCollectiveCapacities:
+    """Derive four reusable TP2 channel capacities from round shapes.
+
+    The optional ``tokens`` override must equal
+    ``max(prefill_chunk_size, slots)``; production uses that same base capacity.
+    """
+    if type(prefill_chunk_size) is not int or prefill_chunk_size <= 0:
+        raise ValueError("prefill chunk capacity must be a positive integer")
+    if type(slots) is not int or slots < 0:
+        raise ValueError("request slots must be a nonnegative integer")
+    if type(world_size) is not int or world_size not in (1, 2):
+        raise ValueError("collective capacities support world size 1 or 2")
+    base_tokens = max(prefill_chunk_size, slots)
+    if tokens is not None and tokens != base_tokens:
+        raise ValueError("tokens override must equal max(prefill_chunk_size, slots)")
+    if type(base_tokens) is not int or base_tokens <= 0:
+        raise ValueError("collective capacities must be positive")
+    if world_size == 1:
+        return SpeculativeCollectiveCapacities(base_tokens, base_tokens, base_tokens, 0)
+
+    shapes = tuple(round_shapes)
+    if shapes and (type(block_size) is not int or block_size <= 0):
+        raise ValueError("speculative shapes require a positive draft block size")
+    packed_max = 0
+    draft_rows_max = 0
+    block_rows_max = 0
+    for shape in shapes:
+        if len(shape) != 3:
+            raise ValueError("speculative round shapes must be (batch, width, packed_tokens)")
+        batch, width, packed = shape
+        if any(type(value) is not int for value in shape):
+            raise ValueError("speculative round shape values must be integers")
+        if batch < 1 or width < 1 or packed < 0:
+            raise ValueError("speculative rounds require positive batch/width and nonnegative packed tokens")
+        packed_max = max(packed_max, packed)
+        draft_rows_max = max(draft_rows_max, batch * (width - 1))
+        block_rows_max = max(block_rows_max, batch * block_size)
+    context_rows_max = max(max(prefill_capacities(prefill_chunk_size)), packed_max)
+    return SpeculativeCollectiveCapacities(
+        all_reduce_tokens=max(base_tokens, packed_max, block_rows_max),
+        hidden_gather_rows=max(base_tokens, packed_max, block_rows_max, context_rows_max),
+        vocabulary_gather_rows=max(base_tokens, packed_max, draft_rows_max),
+        draft_rows_max=draft_rows_max,
+    )
 
 
 def _create_tp2_collectives(
@@ -174,14 +231,25 @@ def _create_tp2_collectives(
     local_vocab: int,
     world_size: int,
     ipc=None,
+    round_shapes=(),
+    block_size: int | None = None,
+    prefill_chunk_size: int | None = None,
 ):
-    """Create TP2 runtimes with capacities for every prefill and decode row."""
-    reduce_tokens = max(slots, tokens)
-    sample_rows = max(slots, tokens)
+    """Create TP2 runtimes with capacities for prefill, decode, and speculative rows."""
+    if prefill_chunk_size is None:
+        prefill_chunk_size = tokens
+    capacities = _speculative_collective_capacities(
+        prefill_chunk_size=prefill_chunk_size,
+        slots=slots,
+        round_shapes=round_shapes,
+        block_size=block_size,
+        world_size=world_size,
+        tokens=tokens,
+    )
     collective = create_all_reduce_runtime(
         group,
         device,
-        max_tokens=reduce_tokens,
+        max_tokens=capacities.all_reduce_tokens,
         hidden_size=hidden_size,
         ipc=ipc,
     )
@@ -195,18 +263,44 @@ def _create_tp2_collectives(
     vocabulary_collective = create_all_gather_runtime(
         group,
         device,
-        max_rows=sample_rows,
+        max_rows=capacities.vocabulary_gather_rows,
         columns=local_vocab * world_size,
         ipc=ipc,
     )
     embedding_collective = create_all_gather_runtime(
         group,
         device,
-        max_rows=_embedding_gather_max_rows(tokens),
+        max_rows=capacities.hidden_gather_rows,
         columns=hidden_size,
         ipc=ipc,
     )
     return collective, prefill_collective, vocabulary_collective, embedding_collective
+
+
+def _draft_round_runtime_kwargs(
+    *,
+    shard,
+    coordinator,
+    runtime,
+    vocabulary_runtime,
+    embedding_runtime,
+) -> dict[str, object]:
+    """Keep draft collectives inactive unless a TP2 draft shard is present."""
+    if shard is None:
+        return dict(
+            shard=None,
+            coordinator=None,
+            runtime=None,
+            vocabulary_runtime=None,
+            embedding_runtime=None,
+        )
+    return dict(
+        shard=shard,
+        coordinator=coordinator,
+        runtime=runtime,
+        vocabulary_runtime=vocabulary_runtime,
+        embedding_runtime=embedding_runtime,
+    )
 
 
 @torch.no_grad()
@@ -224,6 +318,8 @@ def prepare_rank(
     snapshot = Path(snapshot).resolve()
     world_size = len(config.devices)
     shard = TensorParallelShard(rank, world_size)
+    draft_shard = shard if world_size == 2 else None
+    draft_load_kwargs = {"shard": shard} if draft_shard is not None else {}
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     require_ampere_or_ada(
@@ -286,6 +382,7 @@ def prepare_rank(
                         device,
                         locks=shared_locks,
                         progress=progress,
+                        **draft_load_kwargs,
                     )
             release_unused()
 
@@ -362,6 +459,13 @@ def prepare_rank(
                             local_vocab=local_vocab,
                             world_size=world_size,
                             ipc=ipc,
+                            round_shapes=config.speculative_round_shapes,
+                            block_size=(
+                                draft_weights.config.block_size
+                                if draft_weights is not None
+                                else None
+                            ),
+                            prefill_chunk_size=config.prefill_chunk_size,
                         )
                     )
 
@@ -420,6 +524,13 @@ def prepare_rank(
                 dflash_ctx: DFlashRoundContext | None = None
                 spec_round_base_cursor = None
                 round_shapes = config.speculative_round_shapes
+                dflash_runtime_kwargs = _draft_round_runtime_kwargs(
+                    shard=draft_shard,
+                    coordinator=coordinator,
+                    runtime=collective,
+                    vocabulary_runtime=vocabulary_collective,
+                    embedding_runtime=embedding_collective,
+                )
                 if config.dflash:
                     assert draft_weights is not None
                     prefill_context = PreparedContext(
@@ -431,6 +542,7 @@ def prepare_rank(
                         buffers=prefill_cursor,
                         session=session,
                         name_prefix="dflash.prefill_ctx.",
+                        **dflash_runtime_kwargs,
                     )
                     max_verify_batch = max((b for b, _, _ in round_shapes), default=slots)
                     max_verify_width = max((w for _, w, _ in round_shapes), default=1)
@@ -468,6 +580,7 @@ def prepare_rank(
                         buffers=spec_cursor,
                         session=session,
                         name_prefix="dflash.verify_ctx.",
+                        **dflash_runtime_kwargs,
                     )
                     spec_round_base_cursor = spec_cursor
                     rng = SpeculativeRngState.allocate(device, capacity=slots)
@@ -488,6 +601,7 @@ def prepare_rank(
                         fa2_workspace=fa2_workspace,
                         locks=shared_locks,
                         session=session,
+                        **dflash_runtime_kwargs,
                     )
 
                 buffers = dict(
@@ -582,6 +696,7 @@ def prepare_rank(
                                     shared_buffers=prefill_context.shared_buffers_for(capacity),
                                     session=session,
                                     name_prefix=f"{name}.dflash_ctx.",
+                                    **dflash_runtime_kwargs,
                                 )
                                 dflash_contexts.append(step_prefill_ctx)
                             else:
@@ -778,6 +893,7 @@ def prepare_rank(
                                     shared_buffers=verify_context.shared_buffers_for(packed_tokens),
                                     session=session,
                                     name_prefix=f"dflash.verify_ctx.p{packed_tokens}.",
+                                    **dflash_runtime_kwargs,
                                 )
                                 verify_ctx_by_tokens[packed_tokens] = cached_ctx
                                 dflash_contexts.append(cached_ctx)

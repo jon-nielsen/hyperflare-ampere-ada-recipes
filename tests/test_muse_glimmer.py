@@ -341,7 +341,7 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
             fp8_params.kv_cache_dtype.validate(ctx)
         assert type(exc_kv.value) is UsageError
 
-    # TP2 is available only for draft-free EXL3 plans; NVFP4 remains TP1.
+    # TP2 is available for EXL3 plans; NVFP4 remains TP1.
     plain_parameters = replace(ampere_recipe.parameters, speculation=None)
     exl3_ckpt = recipe_registry.resolve("muse-glimmer-1.5-30b-exl3").checkpoint
     tp2_ctx = ParameterContext(

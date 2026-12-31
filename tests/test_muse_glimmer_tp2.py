@@ -481,7 +481,6 @@ def test_embedding_gather_capacity_covers_full_prefill(monkeypatch):
         "all_gather",
         "all_gather",
     )
-    assert bootstrap_module._embedding_gather_max_rows(tokens) == tokens
     embedding_rows = calls["all_gather"][1]["max_rows"]
     assert embedding_rows == tokens
     assert embedding_rows > 128
@@ -541,8 +540,7 @@ def test_recipe_tp2_validation_hooks_and_costs():
         plain_parameters.validate(context(exl3, 3, plain_parameters))
     with pytest.raises(UsageError, match="TP=1 only"):
         plain_parameters.validate(context(nvfp4, 2, plain_parameters))
-    with pytest.raises(UsageError, match="speculative"):
-        RECIPE.parameters.validate(context(exl3, 2, RECIPE.parameters))
+    RECIPE.parameters.validate(context(exl3, 2, RECIPE.parameters))
 
     assert RECIPE.checkpoint_tensor_parallel(exl3) == (1, 2)
     assert RECIPE.checkpoint_tensor_parallel(nvfp4) == (1,)
@@ -558,6 +556,19 @@ def test_recipe_tp2_validation_hooks_and_costs():
     )
     speculative = RECIPE.costs(2, RECIPE.parameters.speculation, exl3)
     assert speculative == RankCosts(50 << 20, 851_968, 5 << 30)
+
+
+def test_adjust_weights_bytes_docstring_matches_tp2_planning():
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        MuseGlimmerParameters,
+    )
+
+    doc = MuseGlimmerParameters.adjust_weights_bytes.__doc__
+    assert "Bootstrap forwards a TP2 draft shard" in doc
+    assert "TP2 planning accepts speculation" in doc
+    assert "two-host TP2 remains rejected" in doc
+    assert "requires INT4 or EXL3 draft weights" in doc
+    assert "BF16 and NVFP4" in doc
 
 
 def _write_minimal_exl3_config(directory):
@@ -662,7 +673,10 @@ def test_exl3_tp2_allowance_uses_sidecar_head_bitrate(tmp_path):
 
     registered = recipe_module.RECIPE.checkpoints[2]
     assert recipe_module.RECIPE.parameters.adjust_weights_bytes(
-        1000, _tp2_parameter_context(registered, recipe_module.RECIPE.parameters)
+        1000, _tp2_parameter_context(
+            registered,
+            recipe_module.replace(recipe_module.RECIPE.parameters, speculation=None),
+        )
     ) == (1000 + 4_433_858)
 
     _write_minimal_exl3_config(tmp_path)
@@ -672,7 +686,10 @@ def test_exl3_tp2_allowance_uses_sidecar_head_bitrate(tmp_path):
     )
     assert inspected.head_bits == 5
     assert recipe_module.RECIPE.parameters.adjust_weights_bytes(
-        1000, _tp2_parameter_context(inspected, recipe_module.RECIPE.parameters)
+        1000, _tp2_parameter_context(
+            inspected,
+            recipe_module.replace(recipe_module.RECIPE.parameters, speculation=None),
+        )
     ) == (1000 + 4_433_858)
 
 
@@ -689,7 +706,10 @@ def test_exl3_tp2_allowance_defaults_to_worst_case_without_metadata(tmp_path):
     )
     assert inspected.head_bits == 6
     assert recipe_module.RECIPE.parameters.adjust_weights_bytes(
-        1000, _tp2_parameter_context(inspected, recipe_module.RECIPE.parameters)
+        1000, _tp2_parameter_context(
+            inspected,
+            recipe_module.replace(recipe_module.RECIPE.parameters, speculation=None),
+        )
     ) == (1000 + 4_487_106)
 
 
@@ -714,7 +734,10 @@ def test_exl3_invalid_sidecar_head_bitrate_uses_worst_case(tmp_path, bits):
     )
     assert inspected.head_bits == 6
     assert recipe_module.RECIPE.parameters.adjust_weights_bytes(
-        1000, _tp2_parameter_context(inspected, recipe_module.RECIPE.parameters)
+        1000, _tp2_parameter_context(
+            inspected,
+            recipe_module.replace(recipe_module.RECIPE.parameters, speculation=None),
+        )
     ) == (1000 + 4_487_106)
 
 
@@ -785,27 +808,27 @@ def test_tp2_planning_prepare_group_and_usage():
     )
 
 
-def test_tp2_parameter_resolution_requires_no_mtp():
+def test_tp2_parameter_resolution_accepts_speculation():
     from argparse import Namespace
     from ignition.cli.serve import resolve_parameters
     from ignition.registry import ResolvedModel
     from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import RECIPE
 
     model = ResolvedModel(RECIPE, RECIPE.checkpoints[2])
-    with pytest.raises(UsageError, match="--no-mtp"):
-        resolve_parameters(
-            model,
-            Namespace(tensor_parallel=2, no_mtp=False),
-            world_size=2,
-            command="export",
-        )
     resolved = resolve_parameters(
+        model,
+        Namespace(tensor_parallel=2, no_mtp=False),
+        world_size=2,
+        command="export",
+    )
+    assert resolved.speculation is not None
+    resolved_without = resolve_parameters(
         model,
         Namespace(tensor_parallel=2, no_mtp=True),
         world_size=2,
         command="export",
     )
-    assert resolved.speculation is None
+    assert resolved_without.speculation is None
     assert RECIPE.parameters.speculation is not None
 
 
